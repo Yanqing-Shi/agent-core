@@ -3061,7 +3061,12 @@ class ReActAgent(BaseAgent):
         )
         logger.warning(str(err))
 
-    async def _init_context(self, session: Optional[Session], *, resume_pending_tool_calls: bool = False) -> ModelContext:
+    async def _init_context(
+        self,
+        session: Optional[Session],
+        *,
+        resume_pending_tool_calls: bool = False,
+    ) -> ModelContext:
         resume_options = {"allow_pending_tool_calls": True} if resume_pending_tool_calls else {}
         if self._config.context_processors:
             context = await self.context_engine.create_context(
