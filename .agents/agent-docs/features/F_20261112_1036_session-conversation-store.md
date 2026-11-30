@@ -16,6 +16,7 @@ files:
   - openjiuwen/core/context_engine/__init__.py
   - openjiuwen/core/context_engine/context_engine.py
   - openjiuwen/core/context_engine/context/context.py
+  - openjiuwen/core/context_engine/context/message_buffer.py
   - openjiuwen/core/context_engine/conversation.py
   - openjiuwen/core/context_engine/processor/base.py
   - openjiuwen/core/context_engine/processor/forked/base.py
@@ -30,6 +31,7 @@ files:
   - openjiuwen/core/common/exception/codes.py
   - tests/unit_tests/core/session/checkpointer/test_conversation_store.py
   - tests/unit_tests/core/context_engine/test_shared_conversation.py
+  - tests/unit_tests/core/context_engine/test_shared_conversation_compaction.py
   - openjiuwen/core/session/agent_team.py
   - openjiuwen/harness/deep_agent.py
   - openjiuwen/harness/subagent_runtime/session_manager.py
@@ -575,3 +577,71 @@ Swarm 以本地 core 运行共享对话、模式切换与权限用例 **2455 pas
 JiuwenSwarm 新增经真实 `ContextCheckpointer` 的用例（还原 core 改动后失败），连同共享对话、快照与权限用例 **2279 passed**。
 未覆盖：除 `MessageOffloader` 外自行写文件的 processor；宿主在线压缩入口在 Swarm 仍未接线。
 未运行格式化或静态检查。
+
+## 2026-11-30 23:05（Asia/Singapore）：追加式共享记录
+
+起因：2026-11-27 的模式切换缓存测试表明，两份互相同步的上下文发给模型的请求与单一共享记录相同，缓存上没有收益；
+与整窗成正比的是本地开销：每次模型请求前整窗编码并写回整份记录，每次运行开始整份读取、解码并拷贝。
+用户决定保留一份共享记录并改为追加式：保存只写新增消息，模式切换不复制，同一执行者再次运行只读取其后追加的部分。
+本节是该决定的实施，共享语义与 `jiuwenswarm:D-20261112-0530-session-conversation-window` 不变，属续写；
+用户确认以已批准的计划为设计依据，不另写 D 文档。契约见 [S_02](../specs/core_runtime/S_02_session-conversation-store.md) 第 2、3、5 节。
+
+改动（core；Swarm 产品代码不变）：
+
+- 存储（`conversation_store.py`）：记录改为头部 + 块；`commit` 写下一 generation 的单块并清理上一 generation；
+  新增 `append`、`read_since`；generation 满 64 块后下一次保存整体重写；旧单条目格式仍可读，其后第一次保存转为新格式。
+- 接口（`schema/conversation.py`）：新增 `ConversationVersion`、`ConversationUpdate`；Protocol 增加 `read_since`、`append`，
+  `commit` 返回版本。`ConversationSnapshot` 不变。
+- 校验（`conversation.py`）：拆出不拷贝的 `validate_conversation`，`conversation_snapshot` 行为不变。
+- context（`context.py`）：`_ConversationSync` 保存已存部分的私有拷贝；`_commit_conversation` 比较后追加或重写；
+  `load_conversation` 经 `read_since` 增量接续或整份装载；usage 失效标记同时作用于私有拷贝
+  （`_invalidate_retained_usage`，替换六处直接调用）；压缩草稿不共享私有拷贝。
+- `message_buffer.py`：`extend_history`、`is_bounded`。
+
+取舍：
+
+- 追加还是重写由“已存部分与私有拷贝按值比较”决定，不用变更标记。调查发现多处代码绕过 context 方法直接修改已存消息：
+  `AbilityManager` 改写工具调用名称/参数，`invalidate_usage_metadata` 写失效标记，
+  `MultimodalContextSummarizerRail` 原地改内容后以同一批对象 `set_messages`，session memory 的 forked agent 与主缓冲区共享消息对象。
+  只靠标记会漏掉这些修改；按值比较全部覆盖，180 条消息约 0.17 ms（字符串共享，比较的是字段）。
+- 未采用：两份记录各自追加（请求与单记录相同，切换时还要复制对方新增部分）；只比较最近若干条（漏掉对较早消息的原地修改）。
+- context 只调用 `read_since`：一次读取得到“追加部分或整份记录”，不必先读增量、失败再读整份。
+- 写入顺序先块后头部，头部是提交点，不依赖 KV 后端的多键事务。代价是一次追加三次数据库往返
+  （读头部做防御检查、写块、写头部），本机 SQLite 每次约 0.8 ms；合并为一次事务留作后续。
+- 有上限的缓冲区（`max_context_message_num`）每次追加都移动可见窗口，仍整份重写、整份装载：正确但无收益。
+
+测量（本机 SQLite，2026-11-25 真实记录 183 条消息 / 2,285,359 字符，经 ContextEngine 公共入口，中位数，两次运行的范围）：
+
+| 步骤 | 改前 | 改后 |
+| --- | --- | --- |
+| 新 context 首次装载 | 13.2–13.5 ms | 13.8–14.1 ms |
+| 保存一轮对话（2 条新消息） | 11.8–16.3 ms | 3.7–4.2 ms |
+| 同一执行者再次运行、无新内容 | 13.3–18.6 ms | 1.7–2.4 ms |
+| 另一模式追加一轮后同一执行者再次运行 | 13.7–16.1 ms | 2.8–3.9 ms |
+
+模型请求、token 与费用不变。Team Leader 每个 Team 周期新建 context，其首次装载仍整份读取。
+
+验证：
+
+- store：新增 10 个用例（三种 provider）：追加与增量读取、追加的 offload handle 与已有 handle 合并、版本不符或记录缺失时拒绝追加、
+  重写换代并清理旧块、64 块后须重写、旧格式读取与转换、写头部前中断不改变记录且下一次写入覆盖残留、重建的记录不被误认、块缺失报错；
+  `test_commit_decodes_only_the_small_header_not_the_stored_messages` 取代原“提交不解码”用例。
+- context：新增 8 个用例（三种 provider）：一次真实 ReAct 运行的每次保存只追加新增部分、原地修改已存工具调用触发重写、
+  保留已存消息时追加而删除/替换时重写、模型切换不重写、offload 随占位消息一同追加、缓存的执行者只读取对方追加的部分且无新内容时不读块、
+  对方重写后整份读取、增量装载同样拒绝未闭合的工具调用。“记录与内存一致”检查加入真实压缩与 offloader 用例。
+- 原先通过替换 `store.commit` / `store.read` 观察写入或制造故障的用例（core 10 个、compaction 的写入计数器、Swarm 1 个）
+  改为同时覆盖两种写入与新的读取入口，断言语义不变；Swarm 用例在改前 core 上同样通过。
+  装载拷贝用例改为“装载拷贝一次整份记录、保存只拷贝新增消息”。
+- core：`core/context_engine`、`core/session`、`core/single_agent`、`agent_teams/harness` **1676 passed**；
+  `harness` 与 `agent_teams`（不含 `test_paths.py`，原因见 test-runs 记录）**14024 passed / 1 failed**：
+  `agent_teams/observability/test_file_exporter_integration.py::test_team_observability_writes_otlp_jsonl`
+  单独运行时改前改后均通过；同一选择在改前提交 `5759bfdac` 上结果相同（**14024 passed / 1 failed**，同一用例），
+  属已有的用例顺序依赖，与本改动无关。
+- Swarm（`combined`，本地 core）：`tests/unit_tests/runtime` 与 `test_context_checkpointer.py` **1407 passed**；
+  server、gateway、权限、快照、压缩、共享对话与 rewind 相关用例 **7877 passed, 19 skipped**。
+- 端到端：本地 core + Swarm（`combined`）在临时数据目录启动，模型换成本地返回固定文本的替身服务，
+  经 Web 通道依次 Agent → Team → Agent（两次 `mode.set` 均成功）。记录为 1 个头部（167 字节，generation 0）与 6 个块，
+  每次保存追加 1–2 条消息（每块 1.6–3 KB），无整体重写；Agent 最后一次请求共 9 条消息，即系统提示加当时记录中的 8 条。
+- 未运行格式化或静态检查；未提交、未推送。
+
+未覆盖：真实模型；远程数据库后端；含成员的 Team 运行；增量装载在端到端中未单独观测（由单元用例覆盖）。

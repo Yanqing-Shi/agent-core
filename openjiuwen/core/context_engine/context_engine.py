@@ -786,8 +786,7 @@ class ContextEngine:
             binding = self._conversation_binding(session, context_id)
             context_binding = context.get_conversation_binding() if isinstance(context, SessionModelContext) else None
             if binding is not None or context_binding is not None:
-                if (binding is None or context_binding is None or binding.key != context_binding.key
-                        or binding.store is not context_binding.store or context.get_session_ref() is not session):
+                if not self._bindings_match(binding, context_binding) or context.get_session_ref() is not session:
                     raise build_error(
                         StatusCode.CONTEXT_EXECUTION_ERROR,
                         error_msg="refresh shared context with this Session before saving",
@@ -863,6 +862,12 @@ class ContextEngine:
             ) from e
 
         return processor
+
+    @staticmethod
+    def _bindings_match(binding: ConversationBinding | None, context_binding: ConversationBinding | None) -> bool:
+        if binding is None or context_binding is None:
+            return False
+        return binding.key == context_binding.key and binding.store is context_binding.store
 
     @staticmethod
     def _conversation_binding(session: Session | None, context_id: str) -> ConversationBinding | None:
