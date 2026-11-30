@@ -238,6 +238,7 @@ class Session:
         *,
         share_stream_writer: bool = True,
         member_name: str | None = None,
+        _checkpointer: Checkpointer | None = None,
     ) -> AgentSession:
         if card is None:
             card = AgentCard(id=agent_id or "team_agent", name=agent_id or "team_agent")
@@ -250,8 +251,11 @@ class Session:
             }
             if member_name:
                 source_metadata["source_member_name"] = member_name
-        child_options = ({"checkpointer": self.checkpointer()}
-                         if self._conversation_binding is not None or self._member_conversation_bindings else {})
+        if _checkpointer is None and (
+            self._conversation_binding is not None or self._member_conversation_bindings
+        ):
+            # A bound Team gives its children the checkpointer that owns the conversation store.
+            _checkpointer = self.checkpointer()
         child = create_agent_session(
             session_id=self._session_id,
             envs=self.get_envs(),
@@ -260,7 +264,7 @@ class Session:
             close_stream_on_post_run=False,
             source_metadata=source_metadata,
             kv_cache_runtime=self.get_kv_cache_runtime(),
-            **child_options,
+            checkpointer=_checkpointer,
         )
         child.set_team_cache_scope(team_id=self._team_id, agent_id=card.id)
         if member_name in self._member_conversation_bindings:
