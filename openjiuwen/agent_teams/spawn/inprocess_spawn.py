@@ -239,8 +239,8 @@ async def inprocess_spawn(
 
     parent_session = getattr(getattr(team_agent, "session_manager", None), "team_session", None)
     get_binding = getattr(parent_session, "get_conversation_binding", None)
-    binding = get_binding() if callable(get_binding) else None
-    if isinstance(binding, ConversationBinding):
+    conversation_binding = get_binding() if callable(get_binding) else None
+    if isinstance(conversation_binding, ConversationBinding):
         member_session = await parent_session.create_member_session(member_id=member_name)
         if fork_from and not fork_from.is_empty():
             await _seed_member_window(
